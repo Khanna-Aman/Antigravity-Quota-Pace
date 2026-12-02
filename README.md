@@ -92,20 +92,41 @@ python3 scripts/quota_tracker.py benchmark
 
 ## Quickstart
 
-### Option 1: Install as a Native Antigravity Plugin (Recommended)
+### Option 1: Install as a Native Antigravity Plugin (Recommended — Zero JSON Editing)
 
-Works across **Antigravity App**, **Antigravity CLI (`agy`)**, and **Antigravity IDE/Extensions**:
+Works across **Antigravity App (desktop chat)**, **Antigravity CLI (`agy`)**, and **Antigravity IDE/Extensions**.
 
+**macOS / Linux (Antigravity App, IDE, or CLI):**
 ```bash
-# Using the Antigravity CLI
-agy plugin install https://github.com/Khanna-Aman/Antigravity-Quota-Pace
-
-# Or clone directly into your global or workspace plugins directory
 git clone https://github.com/Khanna-Aman/Antigravity-Quota-Pace.git \
   ~/.gemini/config/plugins/antigravity-quota-pace
 ```
 
-This automatically wires `hooks.json` (all 4 hooks using `$PLUGIN_DATA`), `rules/AGENTS.md` (soft-landing protocol), and the `/quota-pace` skill.
+**Or via Antigravity CLI (`agy`):**
+```bash
+agy plugin install https://github.com/Khanna-Aman/Antigravity-Quota-Pace
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/Khanna-Aman/Antigravity-Quota-Pace.git `
+  "$env:USERPROFILE\.gemini\config\plugins\antigravity-quota-pace"
+```
+> **Windows note:** If `python3` isn't on your PATH (or opens the Microsoft Store alias), update `python3` to `py -3` or `python` in the cloned `hooks.json`.
+
+This automatically registers `hooks.json` (all 4 lifecycle hooks using `$PLUGIN_DATA`), `rules/AGENTS.md` (soft-landing protocol), and the `/quota-pace` skill.
+
+#### Verify It's Working (30 Seconds)
+1. **Run diagnostics:**
+   ```bash
+   python3 ~/.gemini/config/plugins/antigravity-quota-pace/scripts/quota_tracker.py doctor
+   ```
+   You should see `Result: HEALTHY`.
+2. **Open a new chat in Antigravity:** You'll immediately see a 1-line `Antigravity Quota Pace` status banner at the top of the conversation (**0 LLM tokens**).
+
+#### Disable or Uninstall Anytime
+- **Disable temporarily:** Toggle **Antigravity Quota Pace** off under **Settings → Customizations → Installed** (or `agy plugin disable antigravity-quota-pace`).
+- **Uninstall completely:** `rm -rf ~/.gemini/config/plugins/antigravity-quota-pace` (your existing chats and settings are untouched).
 
 ### Option 2: Standalone Manual Setup (No Plugin)
 
