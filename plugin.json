@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antigravity-quota-pace",
+  "displayName": "Antigravity Quota Pace",
+  "version": "1.0.0",
+  "description": "Soft-landing 5-hour & rolling-weekly quota pacing guard for long-running autonomous /goal and /swarm sessions in Google Antigravity.",
+  "author": {
+    "name": "Aman Khanna",
+    "url": "https://github.com/Khanna-Aman"
+  },
+  "homepage": "https://github.com/Khanna-Aman/Antigravity-Quota-Pace",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Khanna-Aman/Antigravity-Quota-Pace"
+  },
+  "suggestedPrompts": [
+    "Check my current Antigravity quota pace status and burn rate",
+    "Run the Antigravity Quota Pace doctor check",
+    "Reset my weekly quota counter for a fresh weekly cycle"
+  ]
+}

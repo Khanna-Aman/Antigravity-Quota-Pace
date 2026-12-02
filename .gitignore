@@ -1,0 +1,20 @@
+# Runtime state & lock files (never commit personal quota telemetry)
+quota_tracker.json
+quota_tracker.json.lock
+*.tmp
+*.lock
+*.jsonl
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
