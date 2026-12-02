@@ -372,6 +372,108 @@ class HookAndCliIntegrationTests(unittest.TestCase):
             self.assertEqual(after_rst["weekly_budget_windows"], 6.0)
             self.assertEqual(after_rst["pools"]["gemini"]["windows"], [])
 
+    def test_pre_tool_use_catches_mid_turn_transcript_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            tr = Path(td) / "transcript.jsonl"
+            future_reset = qt._fmt_iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2))
+            # Start of turn was 30% (allowed)
+            self._run(["--state-file", str(st), "record", "--pct", "30", "--resets", future_reset])
+            # Mid-turn swarm(models) in transcript drops to 16% before next PreInvocation
+            tr.write_text(
+                json.dumps(
+                    {
+                        "step_index": 7,
+                        "type": "GENERIC",
+                        "content": json.dumps(
+                            {
+                                "models": {
+                                    "gemini-4-neon": {
+                                        "metadata": {"tier": "pro"},
+                                        "quota_remaining": "16%",
+                                        "quota_resets": future_reset,
+                                    }
+                                }
+                            }
+                        ),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            p_deny = self._run(
+                ["--state-file", str(st), "--hook-pre-tool-use"],
+                stdin_obj={
+                    "cwd": td,
+                    "transcriptPath": str(tr),
+                    "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w2"}},
+                },
+            )
+            self.assertEqual(json.loads(p_deny.stdout)["decision"], "deny")
+
+    def test_bouncing_quota_never_refires_same_alert_key(self) -> None:
+        st = qt._new_state(now=dt.datetime(2026, 12, 2, 12, 0, 0, tzinfo=dt.timezone.utc))
+        self.assertTrue(qt._record_alert_sent(st, "coord", "gemini:w3:phase_pace_down"))
+        self.assertTrue(qt._record_alert_sent(st, "coord", "gemini:w3:low20"))
+        # Bouncing back above 20% must NOT re-emit phase_pace_down for the same conversation & window
+        self.assertFalse(qt._record_alert_sent(st, "coord", "gemini:w3:phase_pace_down"))
+
+    def test_malformed_env_soft_land_pct_fails_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            p1 = self._run(
+                ["--state-file", str(st), "--hook-pre-invocation"],
+                stdin_obj={"cwd": td},
+                env_extra={"AGY_PACE_SOFT_LAND_PCT": "not-a-number"},
+            )
+            self.assertEqual(json.loads(p1.stdout), {})
+            p2 = self._run(
+                ["--state-file", str(st), "--hook-pre-invocation"],
+                stdin_obj={"cwd": td},
+                env_extra={"AGY_PACE_SOFT_LAND_PCT": "25%"},
+            )
+            self.assertEqual(json.loads(p2.stdout), {})
+
+    def test_invalid_cli_record_timestamp_returns_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            proc = subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--state-file", str(st), "record", "--pct", "50", "--resets", "bad-ts"],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("invalid ISO-8601", proc.stderr)
+
+
+class PluginManifestSchemaTests(unittest.TestCase):
+    def test_plugin_json_matches_official_v1_schema(self) -> None:
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        allowed_keys = {
+            "$schema", "name", "displayName", "display_name", "description", "version",
+            "disabled", "logo", "suggestedPrompts", "suggested_prompts", "skills",
+            "author", "homepage", "repository", "license", "keywords", "extensions",
+        }
+        self.assertTrue(set(manifest.keys()).issubset(allowed_keys))
+        self.assertIsInstance(manifest["name"], str)
+        self.assertIsInstance(manifest["repository"], str)
+        self.assertIsInstance(manifest["homepage"], str)
+        self.assertIsInstance(manifest["license"], str)
+        self.assertLessEqual(len(manifest.get("suggestedPrompts", [])), 3)
+        self.assertTrue((ROOT / manifest["logo"]).is_file())
+
+    def test_hooks_json_and_skill_frontmatter_valid(self) -> None:
+        hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+        cfg = hooks["antigravity-quota-pace"]
+        for event in ("SessionStart", "PreInvocation", "PreToolUse", "Stop"):
+            self.assertIn(event, cfg)
+            self.assertIsInstance(cfg[event], list)
+        self.assertIn("matcher", cfg["PreToolUse"][0])
+        self.assertIn("hooks", cfg["PreToolUse"][0])
+
+        skill_md = (ROOT / "skills" / "quota-pace" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(skill_md.startswith("---\nname: quota-pace\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

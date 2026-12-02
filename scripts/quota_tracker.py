@@ -158,6 +158,18 @@ def _env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _env_int(name: str, default: int, *, min_val: int = 1, max_val: int = 95) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    cleaned = raw.strip().rstrip("%")
+    try:
+        val = int(float(cleaned))
+    except ValueError:
+        return default
+    return max(min_val, min(max_val, val))
+
+
 def _empty_pool() -> dict[str, Any]:
     return {
         "windows": [],
@@ -238,24 +250,36 @@ def state_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     fh = lock_path.open("a+b")
+    locked = False
     try:
         if fcntl is not None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
         elif msvcrt is not None:  # pragma: no cover - Windows
-            fh.seek(0)
+            fh.seek(0, os.SEEK_END)
             if fh.tell() == 0:
                 fh.write(b"0")
                 fh.flush()
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + 15.0
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
         yield
     finally:
         try:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:  # pragma: no cover - Windows
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            if locked:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             fh.close()
 
@@ -273,7 +297,7 @@ def load_state(path: Path | None = None, *, now: dt.datetime | None = None) -> d
 
 
 def save_state(state: dict[str, Any], path: Path | None = None) -> None:
-    """Atomically persist state via unique temp file + fsync + os.replace."""
+    """Atomically persist state via unique temp file + fsync + retry-safe os.replace."""
     target = path or default_state_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(state, indent=2, sort_keys=False) + "\n"
@@ -286,7 +310,16 @@ def save_state(state: dict[str, Any], path: Path | None = None) -> None:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_name, target)
+        delay = 0.005
+        for attempt in range(6):
+            try:
+                os.replace(tmp_name, target)
+                break
+            except PermissionError:  # pragma: no cover - transient Windows reader contention
+                if attempt == 5:
+                    raise
+                time.sleep(delay)
+                delay *= 2.0
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -622,6 +655,47 @@ def _looks_like_file_read_output(text: str) -> bool:
     return False
 
 
+def _parse_pct_value(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        return fval * 100.0 if 0.0 <= fval <= 1.0 else fval
+    if isinstance(val, str):
+        s = val.strip()
+        if s.endswith("%"):
+            try:
+                return float(s[:-1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _walk_json_for_quota(obj: Any, grouped: dict[tuple[str, str], float], ordered: list[tuple[str, str]]) -> None:
+    """Recursively extract model quota objects from structured JSON (handles arbitrary nesting)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                rem = v.get("quota_remaining")
+                if rem is None:
+                    rem = v.get("remaining_fraction")
+                rst = v.get("quota_resets") or v.get("reset_time")
+                pct = _parse_pct_value(rem)
+                if pct is not None and isinstance(rst, str) and _parse_iso(rst):
+                    pool = infer_pool(str(k))
+                    gkey = (pool, rst.strip())
+                    if gkey not in grouped:
+                        grouped[gkey] = pct
+                        ordered.append(gkey)
+                    elif pct < grouped[gkey]:
+                        grouped[gkey] = pct
+                    continue
+                _walk_json_for_quota(v, grouped, ordered)
+            elif isinstance(v, list):
+                _walk_json_for_quota(v, grouped, ordered)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_json_for_quota(item, grouped, ordered)
+
+
 def _extract_quota_from_text(text: str) -> list[tuple[str, float, str]]:
     """Extract (pool, pct, resets_iso) tuples from a single trusted tool/system text blob."""
     if not text or _looks_like_file_read_output(text):
@@ -632,22 +706,33 @@ def _extract_quota_from_text(text: str) -> list[tuple[str, float, str]]:
     grouped_models: dict[tuple[str, str], float] = {}
     ordered_keys: list[tuple[str, str]] = []
 
-    for m in RE_MODEL_QUOTA_BLOCK.finditer(text):
-        model_name = m.group(1).strip()
-        body = m.group(2)
-        m_rem = RE_QUOTA_REMAINING.search(body)
-        m_rst = RE_QUOTA_RESETS.search(body)
-        if not (m_rem and m_rst):
-            continue
-        pool = infer_pool(model_name)
-        pct = float(m_rem.group(1))
-        resets_iso = m_rst.group(1)
-        gkey = (pool, resets_iso)
-        if gkey not in grouped_models:
-            grouped_models[gkey] = pct
-            ordered_keys.append(gkey)
-        elif pct < grouped_models[gkey]:
-            grouped_models[gkey] = pct
+    # 1. Prefer structured JSON parsing (supports arbitrary nesting & key ordering).
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+            _walk_json_for_quota(parsed, grouped_models, ordered_keys)
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Fallback regex for escaped or embedded JSON blocks inside larger strings.
+    if not ordered_keys:
+        for m in RE_MODEL_QUOTA_BLOCK.finditer(text):
+            model_name = m.group(1).strip()
+            body = m.group(2)
+            m_rem = RE_QUOTA_REMAINING.search(body)
+            m_rst = RE_QUOTA_RESETS.search(body)
+            if not (m_rem and m_rst):
+                continue
+            pool = infer_pool(model_name)
+            pct = float(m_rem.group(1))
+            resets_iso = m_rst.group(1)
+            gkey = (pool, resets_iso)
+            if gkey not in grouped_models:
+                grouped_models[gkey] = pct
+                ordered_keys.append(gkey)
+            elif pct < grouped_models[gkey]:
+                grouped_models[gkey] = pct
 
     results: list[tuple[str, float, str]] = [
         (pool, grouped_models[(pool, rst)], rst) for (pool, rst) in ordered_keys
@@ -1024,14 +1109,28 @@ def _read_stdin_json() -> dict[str, Any]:
 
 
 def _record_alert_sent(state: dict[str, Any], conv_id: str, key: str) -> bool:
-    """Per-conversation alert deduplication so workers never steal the coordinator's alert."""
-    alerts: dict[str, str] = state.setdefault("alerts_sent", {})
+    """Strictly-once per-(conversationId, alert_key) deduplication.
+
+    Tracks a bounded list of sent keys per conversation so:
+    1) A /swarm worker never steals the coordinator's soft-landing alert.
+    2) Fluctuating quota readings never re-fire the same alert in the same window.
+    """
+    alerts: dict[str, Any] = state.setdefault("alerts_sent", {})
     cid = conv_id or "__default__"
-    if alerts.get(cid) == key:
+    existing = alerts.get(cid)
+    if isinstance(existing, str):
+        sent_list: list[str] = [existing] if existing else []
+    elif isinstance(existing, list):
+        sent_list = [str(k) for k in existing]
+    else:
+        sent_list = []
+
+    if key in sent_list:
         return False
-    alerts[cid] = key
+
+    sent_list.append(key)
+    alerts[cid] = sent_list[-16:]
     state["last_alert_key"] = key
-    # Prune oldest entries to keep state file tiny.
     if len(alerts) > MAX_ALERT_CONVERSATIONS:
         for old_k in list(alerts.keys())[:-MAX_ALERT_CONVERSATIONS]:
             alerts.pop(old_k, None)
@@ -1147,7 +1246,20 @@ def run_pre_tool_use_hook(
         return 0
 
     pool = infer_pool(str(payload.get("modelName") or ""))
-    state = load_state(state_path)
+    t_path_str = str(payload.get("transcriptPath") or "")
+    obs = scan_transcript_for_quota(Path(t_path_str)) if t_path_str else []
+    if obs:
+        with state_lock(state_path):
+            state = load_state(state_path)
+            changed = False
+            for obs_pool, pct, resets_iso in obs:
+                if observe_quota(state, pct, resets_iso, pool=obs_pool):
+                    changed = True
+            if changed:
+                save_state(state, state_path)
+    else:
+        state = load_state(state_path)
+
     deny, reason = _should_block_spawn(state, pool=pool, soft_land_pct=soft_land_pct)
     if deny:
         sys.stdout.write(json.dumps({"decision": "deny", "reason": reason}) + "\n")
@@ -1390,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--soft-land-pct",
         type=int,
-        default=int(os.environ.get("AGY_PACE_SOFT_LAND_PCT", str(DEFAULT_SOFT_LAND_PCT))),
+        default=_env_int("AGY_PACE_SOFT_LAND_PCT", DEFAULT_SOFT_LAND_PCT),
         help="Remaining %% threshold to trigger soft-landing & swarm brake (default: 20)",
     )
     ap.add_argument("--hook-session-start", action="store_true", help="Run as Antigravity SessionStart hook")
@@ -1457,6 +1569,12 @@ def main(argv: list[str] | None = None) -> int:
         return run_benchmark(workers=args.workers, runs=args.runs)
 
     if args.cmd == "reset-week":
+        if args.budget is not None and args.budget < 0.5:
+            print("Error: --budget must be >= 0.5 window-equivalents", file=sys.stderr)
+            return 2
+        if args.max_windows is not None and args.max_windows < 1:
+            print("Error: --max-windows must be >= 1", file=sys.stderr)
+            return 2
         with state_lock(st_path):
             state = load_state(st_path)
             reset_week(state, weekly_budget=args.budget, max_windows=args.max_windows, pool=args.pool)
@@ -1465,6 +1583,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "record":
+        if _parse_iso(args.resets) is None:
+            print(f"Error: invalid ISO-8601 timestamp for --resets: {args.resets!r}", file=sys.stderr)
+            return 2
         with state_lock(st_path):
             state = load_state(st_path)
             observe_quota(state, args.pct, args.resets, pool=args.pool, source="cli")

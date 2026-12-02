@@ -1,11 +1,23 @@
-# Antigravity Quota Pace
+<p align="center">
+  <img src="assets/logo.svg" alt="Antigravity Quota Pace logo" width="84" height="84">
+</p>
 
-[![CI](https://github.com/Khanna-Aman/Antigravity-Quota-Pace/actions/workflows/ci.yml/badge.svg)](https://github.com/Khanna-Aman/Antigravity-Quota-Pace/actions/workflows/ci.yml)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
-[![Dependencies: None](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg)](#architecture)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+<h1 align="center">Antigravity Quota Pace</h1>
+
+<p align="center">
+  <a href="https://github.com/Khanna-Aman/Antigravity-Quota-Pace/actions/workflows/ci.yml"><img src="https://github.com/Khanna-Aman/Antigravity-Quota-Pace/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.9%2B-blue.svg" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen.svg" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/surfaces-App%20%7C%20CLI%20%7C%20IDE-purple.svg" alt="Antigravity Surfaces">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT License"></a>
+</p>
 
 **A zero-dependency, native Google Antigravity Plugin (App, CLI & IDE) that prevents long-running autonomous `/goal` and `/swarm` sessions from crashing into `429` wakeup freezes or silently burning through rolling weekly quotas.**
+
+```text
+$ python3 scripts/quota_tracker.py status
+Antigravity Quota Pace [gemini]: [#####-----] `1.99/4.00 wk-eq` (`FULL_GRIND`) | 5h `65%` (resets `2026-12-02T11:21:30Z` in 2h 36m)
+```
 
 > Built and battle-tested on **Google AI Pro** for heavy multi-window autonomous runs, with weighted rolling-7d burn and a configurable weekly budget (`--budget`) so **Google AI Ultra** and lighter workflows work cleanly with zero false alarms.
 
