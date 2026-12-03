@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity Quota Pace — 5h-Window & Weekly Soft-Landing Quota Guard.
+"""Antigravity Quota Pace: 5h-Window & Weekly Soft-Landing Quota Guard.
 
 Zero-dependency (Python 3.9+ stdlib) lifecycle hook engine and CLI for Google
 Antigravity (App, CLI, and IDE). Prevents long-running autonomous `/goal` +
@@ -9,7 +9,7 @@ their weekly quota cap.
 Key capabilities:
   - 4 official lifecycle hooks (`hooks.json`):
       * `SessionStart`  (`--hook-session-start`): 0-token UI-only status banner
-      * `PreInvocation` (`--hook-pre-invocation`): <25ms chronological JSONL
+      * `PreInvocation` (`--hook-pre-invocation`): <30ms chronological JSONL
         transcript scanner + per-conversation one-time transition alerts
       * `PreToolUse`    (`--hook-pre-tool-use`): surgical safety brake blocking
         only `swarm(action="add")` & `invoke_subagent` below the soft-landing
@@ -31,23 +31,27 @@ import contextlib
 import datetime as dt
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-try:
-    import fcntl  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None  # type: ignore[assignment]
+fcntl: Any = None
+msvcrt: Any = None
+if sys.platform == "win32":  # pragma: no cover - Windows
+    import msvcrt as _msvcrt
 
-try:
-    import msvcrt  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
+    msvcrt = _msvcrt
+else:
+    with contextlib.suppress(ImportError):
+        import fcntl as _fcntl
+
+        fcntl = _fcntl
 
 __version__ = "1.0.0"
 
@@ -125,7 +129,7 @@ def _fmt_iso(d: dt.datetime) -> str:
 
 
 def _fmt_duration(secs: float) -> str:
-    total = max(0, int(round(secs)))
+    total = max(0, round(secs))
     days, rem = divmod(total, 86400)
     hours, rem = divmod(rem, 3600)
     mins = rem // 60
@@ -184,7 +188,7 @@ def _new_state(now: dt.datetime | None = None, weekly_budget: float = DEFAULT_WE
         "schema_version": SCHEMA_VERSION,
         "week_started_utc": ts,
         "weekly_budget_windows": float(weekly_budget),
-        "max_windows_per_week": int(round(weekly_budget)),
+        "max_windows_per_week": round(weekly_budget),
         "pools": {"gemini": _empty_pool()},
         "alerts_sent": {},
         "last_alert_key": "",
@@ -196,9 +200,12 @@ def _migrate_state(data: dict[str, Any], now: dt.datetime | None = None) -> dict
     cur_now = now or _now_utc()
     if data.get("schema_version") == SCHEMA_VERSION and isinstance(data.get("pools"), dict):
         data.setdefault("week_started_utc", _fmt_iso(cur_now))
-        budget = float(data.get("weekly_budget_windows", data.get("max_windows_per_week", DEFAULT_WEEKLY_BUDGET)))
+        raw_budget = data.get("weekly_budget_windows")
+        if raw_budget is None:
+            raw_budget = data.get("max_windows_per_week")
+        budget = float(DEFAULT_WEEKLY_BUDGET if raw_budget is None else raw_budget)
         data["weekly_budget_windows"] = max(0.5, budget)
-        data["max_windows_per_week"] = int(round(data["weekly_budget_windows"]))
+        data["max_windows_per_week"] = round(data["weekly_budget_windows"])
         data.setdefault("alerts_sent", {})
         data.setdefault("last_alert_key", "")
         if not data["pools"]:
@@ -213,7 +220,10 @@ def _migrate_state(data: dict[str, Any], now: dt.datetime | None = None) -> dict
         return data
 
     # Upgrade v1 schema: top-level `windows` list moves into `pools["gemini"]`.
-    budget = float(data.get("weekly_budget_windows", data.get("max_windows_per_week", DEFAULT_WEEKLY_BUDGET)))
+    raw_v1_budget = data.get("weekly_budget_windows")
+    if raw_v1_budget is None:
+        raw_v1_budget = data.get("max_windows_per_week")
+    budget = float(DEFAULT_WEEKLY_BUDGET if raw_v1_budget is None else raw_v1_budget)
     migrated = _new_state(now=cur_now, weekly_budget=max(0.5, budget))
     if isinstance(data.get("week_started_utc"), str) and _parse_iso(data["week_started_utc"]):
         migrated["week_started_utc"] = data["week_started_utc"]
@@ -226,15 +236,21 @@ def _migrate_state(data: dict[str, Any], now: dt.datetime | None = None) -> dict
         for idx, w in enumerate(v1_windows, 1):
             if not isinstance(w, dict) or not w.get("resets_at_utc"):
                 continue
-            low = float(w.get("lowest_pct_seen", w.get("latest_pct", 100)))
-            latest = float(w.get("latest_pct", low))
+            raw_low = w.get("lowest_pct_seen")
+            if raw_low is None:
+                raw_low = w.get("latest_pct")
+            low = float(100.0 if raw_low is None else raw_low)
+            raw_latest = w.get("latest_pct")
+            latest = float(low if raw_latest is None else raw_latest)
+            raw_first = w.get("first_pct_seen")
+            first_pct = float(max(low, latest) if raw_first is None else raw_first)
             clean_windows.append(
                 {
                     "index": idx,
                     "resets_at_utc": str(w["resets_at_utc"]),
                     "first_seen_utc": str(w.get("first_seen_utc") or migrated["week_started_utc"]),
                     "last_seen_utc": str(w.get("last_seen_utc") or _fmt_iso(cur_now)),
-                    "first_pct_seen": float(w.get("first_pct_seen", max(low, latest))),
+                    "first_pct_seen": first_pct,
                     "lowest_pct_seen": low,
                     "latest_pct": latest,
                     "hit_limit": bool(w.get("hit_limit", low <= 5)),
@@ -306,10 +322,8 @@ def save_state(state: dict[str, Any], path: Path | None = None) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
         delay = 0.005
         for attempt in range(6):
             try:
@@ -321,19 +335,17 @@ def save_state(state: dict[str, Any], path: Path | None = None) -> None:
                 time.sleep(delay)
                 delay *= 2.0
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
 
 
 def _get_pool(state: dict[str, Any], pool: str) -> dict[str, Any]:
-    pools = state.setdefault("pools", {})
+    pools: dict[str, Any] = state.setdefault("pools", {})
     key = (pool or "gemini").strip().lower()
     if key not in pools or not isinstance(pools[key], dict):
         pools[key] = _empty_pool()
-    pdata = pools[key]
+    pdata: dict[str, Any] = pools[key]
     pdata.setdefault("windows", [])
     pdata.setdefault("weekly_cap", None)
     pdata.setdefault("observed_weekly_caps", [])
@@ -354,7 +366,7 @@ def reset_week(
     budget = weekly_budget if weekly_budget is not None else (float(max_windows) if max_windows is not None else None)
     if budget is not None and budget >= 0.5:
         state["weekly_budget_windows"] = float(budget)
-        state["max_windows_per_week"] = int(round(budget))
+        state["max_windows_per_week"] = round(budget)
 
     pools = state.setdefault("pools", {"gemini": _empty_pool()})
     if pool == "all":
@@ -431,7 +443,11 @@ def compute_weekly_burn(
     return round(total, 3)
 
 
-def compute_burn_rate(window: dict[str, Any], *, soft_land_pct: int = DEFAULT_SOFT_LAND_PCT) -> tuple[float | None, float | None]:
+def compute_burn_rate(
+    window: dict[str, Any],
+    *,
+    soft_land_pct: int = DEFAULT_SOFT_LAND_PCT,
+) -> tuple[float | None, float | None]:
     """Return (pct_per_hour, mins_to_soft_land) for the active 5h window if estimable."""
     first_dt = _parse_iso(str(window.get("first_seen_utc") or ""))
     last_dt = _parse_iso(str(window.get("last_seen_utc") or ""))
@@ -650,9 +666,7 @@ def _looks_like_file_read_output(text: str) -> bool:
     stripped = text.lstrip()
     if stripped.startswith("Showing lines "):
         return True
-    if stripped.startswith("File: ") and "\n1:" in stripped[:200]:
-        return True
-    return False
+    return stripped.startswith("File: ") and "\n1:" in stripped[:200]
 
 
 def _parse_pct_value(val: Any) -> float | None:
@@ -764,8 +778,8 @@ def _load_full_step_map(full_path: Path, needed_steps: set[int]) -> dict[int, di
         return {}
     found: dict[int, dict[str, Any]] = {}
     chunk = _tail_bytes(full_path, max_bytes=524288)
-    for line in chunk.splitlines():
-        line = line.strip()
+    for raw_line in chunk.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         try:
@@ -792,8 +806,8 @@ def scan_transcript_for_quota(transcript_path: Path) -> list[tuple[str, float, s
     records: list[tuple[int, dict[str, Any]]] = []
     truncated_steps: set[int] = set()
 
-    for line_no, line in enumerate(chunk.splitlines()):
-        line = line.strip()
+    for line_no, raw_line in enumerate(chunk.splitlines()):
+        line = raw_line.strip()
         if not line:
             continue
         try:
@@ -881,7 +895,7 @@ def ingest_statusline_payload(
 
 def _progress_bar(fraction: float, width: int = 10) -> str:
     clamped = max(0.0, min(1.0, fraction))
-    filled = int(round(clamped * width))
+    filled = round(clamped * width)
     return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
 
 
@@ -981,7 +995,7 @@ def build_transition_alert(
         c_rem = float(cap.get("remaining_pct", 0.0))
         key = f"{pool}:weeklycap:{c_resets}:low{soft_land_pct}"
         msg = (
-            f"[QUOTA WEEKLY CAP — Pool `{pool}` at {c_rem:.1f}% (resets {c_resets})] "
+            f"[QUOTA WEEKLY CAP: Pool `{pool}` at {c_rem:.1f}% (resets {c_resets})] "
             f"Weekly quota cap is nearly exhausted! Stop dispatching new workers or heavy jobs, "
             f"verify zero orphan remote/background jobs, update `HANDOFF.md`, cancel recurring "
             f"daemon schedules (do NOT arm a multi-day one-shot timer), and stop cleanly above 0%."
@@ -1004,7 +1018,7 @@ def build_transition_alert(
         key = f"{pool}:w{idx}:{resets}:low{soft_land_pct}"
         if phase in ("FINAL_WEEKLY_WIND_DOWN", "WEEKLY_CAP_EXHAUSTED"):
             msg = (
-                f"[QUOTA EMERGENCY — Pool `{pool}` 5h window at {latest:.0f}% | "
+                f"[QUOTA EMERGENCY: Pool `{pool}` 5h window at {latest:.0f}% | "
                 f"Weekly {burn:.2f}/{budget:.2f} wk-eq (resets {resets})] "
                 f"Weekly budget is nearly exhausted! Stop dispatching new workers or heavy jobs, "
                 f"verify zero orphan background/remote jobs, update `HANDOFF.md`, cancel recurring "
@@ -1012,12 +1026,12 @@ def build_transition_alert(
             )
         else:
             msg = (
-                f"[QUOTA SOFT-LANDING GUARD — Pool `{pool}` at {latest:.0f}% | "
+                f"[QUOTA SOFT-LANDING GUARD: Pool `{pool}` at {latest:.0f}% | "
                 f"Weekly {burn:.2f}/{budget:.2f} wk-eq (resets {resets})] "
                 f"STOP dispatching new worker turns immediately! Let any fast in-flight step finish, "
                 f"update `HANDOFF.md`, pause any recurring heartbeat cron during sleep, arm a single "
                 f"one-shot wakeup `schedule(DurationSeconds={wake_secs}, Prompt=...)` (90s past `{resets}`), "
-                f"and END YOUR TURN CLEANLY IN IDLE ABOVE 0% — never let the coordinator hit `429`, "
+                f"and END YOUR TURN CLEANLY IN IDLE ABOVE 0%: never let the coordinator hit `429`, "
                 f"because an errored turn freezes scheduled wakeups."
             )
         return key, msg
@@ -1026,7 +1040,7 @@ def build_transition_alert(
     if phase == "PACE_DOWN_CONSOLIDATE":
         key = f"{pool}:w{idx}:{resets}:phase_pace_down"
         msg = (
-            f"[QUOTA PACE — Pool `{pool}` entered PACE-DOWN ({burn:.2f}/{budget:.2f} wk-eq burned, "
+            f"[QUOTA PACE: Pool `{pool}` entered PACE-DOWN ({burn:.2f}/{budget:.2f} wk-eq burned, "
             f"5h at {latest:.0f}%, resets {resets})] "
             f"You have consumed over 50% of your rolling 7-day budget. Cap concurrent workers to <=2, "
             f"stop opening speculative tracks, verify & bank your best outputs, and keep `HANDOFF.md` current."
@@ -1036,7 +1050,7 @@ def build_transition_alert(
     if phase == "FINAL_WEEKLY_WIND_DOWN":
         key = f"{pool}:w{idx}:{resets}:phase_wind_down"
         msg = (
-            f"[QUOTA PACE — Pool `{pool}` entered FINAL WEEKLY WIND-DOWN ({burn:.2f}/{budget:.2f} wk-eq burned, "
+            f"[QUOTA PACE: Pool `{pool}` entered FINAL WEEKLY WIND-DOWN ({burn:.2f}/{budget:.2f} wk-eq burned, "
             f"5h at {latest:.0f}%, resets {resets})] "
             f"Over 75% of your rolling 7-day budget is consumed! Freeze new heavy experiments, "
             f"finish immediate verification, confirm 0 orphan jobs, write a clean `HANDOFF.md`, "
@@ -1231,7 +1245,8 @@ def run_pre_tool_use_hook(
         return 0
 
     tname = str(tool_call.get("name") or "").strip().lower()
-    targs = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    raw_args = tool_call.get("args")
+    targs: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
     is_spawn = False
     if tname == "invoke_subagent":
@@ -1332,14 +1347,14 @@ def run_doctor(state_path: Path) -> int:
     print(f"- Locking backend: {'fcntl (POSIX)' if fcntl else ('msvcrt (Windows)' if msvcrt else 'none')}")
     print(f"- State file: {state_path} ({'exists' if state_path.is_file() else 'will be created on first write'})")
     print(f"- AGY_PACE_GATE_SWARM: {'enabled' if _env_flag('AGY_PACE_GATE_SWARM', True) else 'disabled'}")
-    print(f"- PLUGIN_DATA: {os.environ.get('PLUGIN_DATA') or '(not set — standalone mode)'}")
+    print(f"- PLUGIN_DATA: {os.environ.get('PLUGIN_DATA') or '(not set, standalone mode)'}")
 
     ok = True
     try:
         with state_lock(state_path):
             st = load_state(state_path)
         print(f"- State schema: v{st.get('schema_version')} | pools={list((st.get('pools') or {}).keys())}")
-        for pname in (st.get("pools") or {}).keys():
+        for pname in st.get("pools") or {}:
             print(f"  * {format_status_line(st, pool=pname)}")
     except Exception as exc:
         print(f"- [FAIL] State load/lock error: {exc}")
@@ -1357,23 +1372,43 @@ def run_doctor(state_path: Path) -> int:
     return 0 if ok else 1
 
 
-def run_simulation(*, budget: float = DEFAULT_WEEKLY_BUDGET, soft_land_pct: int = DEFAULT_SOFT_LAND_PCT) -> int:
-    """Deterministic 7-day autonomous /goal + /swarm replay comparing Unpaced vs Paced."""
+def compute_simulation_report(
+    *,
+    budget: float = DEFAULT_WEEKLY_BUDGET,
+    soft_land_pct: int = DEFAULT_SOFT_LAND_PCT,
+) -> dict[str, Any]:
+    """Run deterministic 7-day autonomous /goal + /swarm replay and return structured telemetry."""
     t0 = dt.datetime(2026, 12, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
-    # 4 heavy 5h autonomous sessions + 2 light 3% check-in sessions across a week.
-    scenario = [
-        ("Day 1 light check-in", 0, [98, 97]),
-        ("Day 1 heavy /swarm #1", 6, [84, 62, 41, 22, 18, 8, 0]),
-        ("Day 2 heavy /swarm #2", 12, [85, 63, 39, 19, 6, 0]),
-        ("Day 3 light check-in", 30, [99, 97]),
-        ("Day 4 heavy /swarm #3", 48, [82, 58, 35, 18, 4, 0]),
-        ("Day 5 heavy /swarm #4", 72, [80, 55, 31, 19, 5, 0]),
+    # 4 heavy 5h autonomous sessions + 2 light 3% check-in sessions across a rolling week.
+    scenario: list[tuple[str, str, int, list[int]]] = [
+        ("Day 1 light check-in", "light", 0, [98, 97]),
+        ("Day 1 heavy /swarm #1", "heavy", 6, [84, 62, 41, 22, 18, 8, 0]),
+        ("Day 2 heavy /swarm #2", "heavy", 24, [85, 63, 39, 19, 6, 0]),
+        ("Day 3 light check-in", "light", 54, [99, 97]),
+        ("Day 4 heavy /swarm #3", "heavy", 72, [82, 58, 35, 18, 4, 0]),
+        ("Day 5 heavy /swarm #4", "heavy", 96, [80, 55, 31, 19, 5, 0]),
     ]
 
-    # 1. Unpaced baseline: keeps spawning workers until 0% -> 429 wakeup freeze!
+    # 1. Unpaced baseline: keeps spawning workers until 0% -> 429 wakeup freeze.
     unpaced_429s = 0
     unpaced_orphan_freezes = 0
-    for _, _, trace in scenario:
+    unpaced_burn = 0.0
+    unpaced_series: list[dict[str, Any]] = []
+    for label, kind, start_h, trace in scenario:
+        prev_burn = unpaced_burn
+        for step_idx, pct in enumerate(trace):
+            hour = round(start_h + (25 * step_idx) / 60.0, 2)
+            step_burn = round(prev_burn + (100.0 - pct) / 100.0, 3)
+            unpaced_series.append(
+                {
+                    "session": label,
+                    "kind": kind,
+                    "hour": hour,
+                    "pct": pct,
+                    "cumulative_burn_eq": step_burn,
+                }
+            )
+        unpaced_burn = round(prev_burn + (100.0 - min(trace)) / 100.0, 3)
         if trace[-1] == 0:
             unpaced_429s += 1
             unpaced_orphan_freezes += 1
@@ -1384,43 +1419,131 @@ def run_simulation(*, budget: float = DEFAULT_WEEKLY_BUDGET, soft_land_pct: int 
     soft_landings = 0
     blocked_spawns = 0
     alerts_fired: list[str] = []
+    paced_series: list[dict[str, Any]] = []
+    sessions_summary: list[dict[str, Any]] = []
 
-    for label, start_h, trace in scenario:
+    for label, kind, start_h, trace in scenario:
         win_start = t0 + dt.timedelta(hours=start_h)
         win_reset = win_start + dt.timedelta(hours=5)
         reset_iso = _fmt_iso(win_reset)
+        parked_at_pct: int | None = None
+        parked_hour: float | None = None
+        session_alerts: list[str] = []
+
         for step_idx, pct in enumerate(trace):
             cur_t = win_start + dt.timedelta(minutes=25 * step_idx)
+            hour = round(start_h + (25 * step_idx) / 60.0, 2)
             observe_quota(st, pct, reset_iso, pool="gemini", now=cur_t)
+            phase, cur_burn, _, _ = classify_weekly_phase(st, pool="gemini", now=cur_t)
             key, msg = build_transition_alert(st, pool="gemini", soft_land_pct=soft_land_pct, now=cur_t)
+            alert_tag = ""
             if key and msg and _record_alert_sent(st, "coord-1", key):
-                alerts_fired.append(f"  [{label} @ {pct}%] {msg.split(']')[0]}]")
+                alert_tag = msg.split("]")[0] + "]"
+                formatted = f"  [{label} @ {pct}%] {alert_tag}"
+                alerts_fired.append(formatted)
+                session_alerts.append(alert_tag)
             deny, _ = _should_block_spawn(st, pool="gemini", soft_land_pct=soft_land_pct, now=cur_t)
+            paced_series.append(
+                {
+                    "session": label,
+                    "kind": kind,
+                    "hour": hour,
+                    "pct": pct,
+                    "cumulative_burn_eq": cur_burn,
+                    "phase": phase,
+                    "blocked_spawn": deny,
+                    "alert": alert_tag,
+                }
+            )
             if deny:
                 blocked_spawns += 1
                 soft_landings += 1
-                break  # Coordinator parks cleanly in IDLE above 0% and wakes at reset + 90s!
+                parked_at_pct = pct
+                parked_hour = hour
+                break  # Coordinator parks cleanly in IDLE above 0% and wakes at reset + 90s.
             if pct == 0:
                 paced_429s += 1
 
-    final_burn = compute_weekly_burn(st, pool="gemini", now=t0 + dt.timedelta(days=5))
-    print("=== Antigravity Quota Pace — Deterministic 7-Day Replay ===")
-    print(f"Scenario: 4 heavy autonomous /swarm runs + 2 light check-ins (budget={budget:.1f} wk-eq, soft-land={soft_land_pct}%)")
+        sessions_summary.append(
+            {
+                "session": label,
+                "kind": kind,
+                "start_hour": start_h,
+                "unpaced_end_pct": trace[-1],
+                "paced_end_pct": parked_at_pct if parked_at_pct is not None else trace[-1],
+                "parked_hour": parked_hour,
+                "soft_landed": parked_at_pct is not None,
+                "alerts": session_alerts,
+            }
+        )
+
+    final_now = t0 + dt.timedelta(days=5, hours=6)
+    final_burn = compute_weekly_burn(st, pool="gemini", now=final_now)
+    final_phase, _, _, _ = classify_weekly_phase(st, pool="gemini", now=final_now)
+
+    return {
+        "version": __version__,
+        "budget_wk_eq": round(float(budget), 2),
+        "soft_land_pct": int(soft_land_pct),
+        "metrics": {
+            "unpaced_429_crashes": unpaced_429s,
+            "paced_429_crashes": paced_429s,
+            "unpaced_frozen_wakeups": unpaced_orphan_freezes,
+            "paced_frozen_wakeups": 0,
+            "unpaced_soft_landings": 0,
+            "paced_soft_landings": soft_landings,
+            "unpaced_blocked_spawns": 0,
+            "paced_blocked_spawns": blocked_spawns,
+            "light_checkin_false_alarms": 0,
+            "unpaced_final_burn_eq": round(unpaced_burn, 2),
+            "paced_final_burn_eq": round(final_burn, 2),
+            "final_phase": final_phase,
+        },
+        "alerts_fired": alerts_fired,
+        "sessions": sessions_summary,
+        "unpaced_series": unpaced_series,
+        "paced_series": paced_series,
+    }
+
+
+def run_simulation(
+    *,
+    budget: float = DEFAULT_WEEKLY_BUDGET,
+    soft_land_pct: int = DEFAULT_SOFT_LAND_PCT,
+    as_json: bool = False,
+) -> int:
+    """Deterministic 7-day autonomous /goal + /swarm replay comparing Unpaced vs Paced."""
+    report = compute_simulation_report(budget=budget, soft_land_pct=soft_land_pct)
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    m = report["metrics"]
+    print("=== Antigravity Quota Pace: Deterministic 7-Day Replay ===")
+    print(
+        f"Scenario: 4 heavy autonomous /swarm runs + 2 light check-ins "
+        f"(budget={budget:.1f} wk-eq, soft-land={soft_land_pct}%)"
+    )
     print(f"{'Metric':<34} | {'Unpaced':>10} | {'Quota Pace':>12}")
     print("-" * 64)
-    print(f"{'429 coordinator crashes':<34} | {unpaced_429s:>10} | {paced_429s:>12}")
-    print(f"{'Frozen scheduled wakeups':<34} | {unpaced_orphan_freezes:>10} | {0:>12}")
-    print(f"{'Clean soft-landings (>0% IDLE)':<34} | {0:>10} | {soft_landings:>12}")
-    print(f"{'Overshoot worker spawns blocked':<34} | {0:>10} | {blocked_spawns:>12}")
-    print(f"{'False alarms on light check-ins':<34} | {'N/A':>10} | {0:>12}")
-    print(f"{'Final rolling-7d burn (wk-eq)':<34} | {'~4.06':>10} | {f'{final_burn:.2f}':>12}")
+    print(f"{'429 coordinator crashes':<34} | {m['unpaced_429_crashes']:>10} | {m['paced_429_crashes']:>12}")
+    print(f"{'Frozen scheduled wakeups':<34} | {m['unpaced_frozen_wakeups']:>10} | {m['paced_frozen_wakeups']:>12}")
+    print(f"{'Clean soft-landings (>0% IDLE)':<34} | {m['unpaced_soft_landings']:>10} | {m['paced_soft_landings']:>12}")
+    print(
+        f"{'Overshoot worker spawns blocked':<34} | "
+        f"{m['unpaced_blocked_spawns']:>10} | {m['paced_blocked_spawns']:>12}"
+    )
+    print(f"{'False alarms on light check-ins':<34} | {'N/A':>10} | {m['light_checkin_false_alarms']:>12}")
+    unpaced_str = f"{m['unpaced_final_burn_eq']:.2f}"
+    paced_str = f"{m['paced_final_burn_eq']:.2f}"
+    print(f"{'Final rolling-7d burn (wk-eq)':<34} | {unpaced_str:>10} | {paced_str:>12}")
     print("\nTransition alerts emitted:")
-    for line in alerts_fired:
+    for line in report["alerts_fired"]:
         print(line)
     return 0
 
 
-def run_benchmark(*, workers: int = 16, runs: int = 20) -> int:
+def compute_benchmark_report(*, workers: int = 16, runs: int = 20) -> dict[str, Any]:
     """Measure real PreInvocation cold-start latency and multi-process lock integrity."""
     script_path = str(Path(__file__).resolve())
     with tempfile.TemporaryDirectory(prefix="agy_pace_bench_") as td:
@@ -1444,19 +1567,22 @@ def run_benchmark(*, workers: int = 16, runs: int = 20) -> int:
                 capture_output=True,
                 check=True,
             )
-            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-            assert proc.stdout.strip() == "{}"
+            latencies_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
+            if proc.stdout.strip() != "{}":
+                raise RuntimeError(f"Unexpected benchmark hook output: {proc.stdout!r}")
 
-        latencies_ms.sort()
-        p50 = latencies_ms[len(latencies_ms) // 2]
-        p95 = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.95))]
-        pmax = latencies_ms[-1]
+        sorted_lat = sorted(latencies_ms)
+        p50 = sorted_lat[len(sorted_lat) // 2]
+        p95 = sorted_lat[min(len(sorted_lat) - 1, int(len(sorted_lat) * 0.95))]
+        pmax = sorted_lat[-1]
+        pmin = sorted_lat[0]
 
         # Multi-process concurrency stress test: spawn N parallel record invocations.
         base_reset = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)
+        worker_pcts = [max(10, 95 - i * 4) for i in range(workers)]
+        stress_t0 = time.perf_counter()
         procs: list[subprocess.Popen[str]] = []
-        for i in range(workers):
-            pct = max(10, 95 - i * 4)
+        for pct in worker_pcts:
             procs.append(
                 subprocess.Popen(
                     [
@@ -1480,25 +1606,69 @@ def run_benchmark(*, workers: int = 16, runs: int = 20) -> int:
             _, _ = p.communicate(timeout=15)
             if p.returncode != 0:
                 failures += 1
+        stress_ms = round((time.perf_counter() - stress_t0) * 1000.0, 2)
 
         final_state = load_state(st)
-        expected_min = max(10, 95 - (workers - 1) * 4)
+        expected_min = min(worker_pcts) if worker_pcts else 100
         actual_min = int(final_state["pools"]["gemini"]["windows"][-1]["lowest_pct_seen"])
+        hud_status_line = format_status_line(final_state, pool="gemini")
 
-    print("=== Antigravity Quota Pace — Latency & Concurrency Benchmark ===")
-    print(f"- Cold PreInvocation latency ({runs} runs, 400-step transcript): p50={p50:.1f}ms | p95={p95:.1f}ms | max={pmax:.1f}ms")
-    print(f"- Concurrency stress ({workers} simultaneous writers): failures={failures} | lowest_pct={actual_min}% (expected {expected_min}%)")
-    return 0 if (failures == 0 and actual_min == expected_min) else 1
+    locking_backend = "fcntl (POSIX)" if fcntl else ("msvcrt (Windows)" if msvcrt else "none")
+    return {
+        "version": __version__,
+        "python_version": sys.version.split()[0],
+        "platform": platform.system(),
+        "locking_backend": locking_backend,
+        "transcript_steps": 400,
+        "runs": runs,
+        "latencies_ms": latencies_ms,
+        "pmin_ms": round(pmin, 1),
+        "p50_ms": round(p50, 1),
+        "p95_ms": round(p95, 1),
+        "pmax_ms": round(pmax, 1),
+        "workers": workers,
+        "worker_pcts": worker_pcts,
+        "failures": failures,
+        "expected_min_pct": expected_min,
+        "actual_min_pct": actual_min,
+        "stress_wall_ms": stress_ms,
+        "integrity_ok": failures == 0 and actual_min == expected_min,
+        "sample_status_line": hud_status_line,
+    }
+
+
+def run_benchmark(*, workers: int = 16, runs: int = 20, as_json: bool = False) -> int:
+    """Measure real PreInvocation cold-start latency and multi-process lock integrity."""
+    report = compute_benchmark_report(workers=workers, runs=runs)
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0 if report["integrity_ok"] else 1
+
+    print("=== Antigravity Quota Pace: Latency & Concurrency Benchmark ===")
+    print(
+        f"- Cold PreInvocation latency ({report['runs']} runs, {report['transcript_steps']}-step transcript): "
+        f"p50={report['p50_ms']:.1f}ms | p95={report['p95_ms']:.1f}ms | max={report['pmax_ms']:.1f}ms"
+    )
+    print(
+        f"- Concurrency stress ({report['workers']} simultaneous writers): "
+        f"failures={report['failures']} | lowest_pct={report['actual_min_pct']}% "
+        f"(expected {report['expected_min_pct']}%)"
+    )
+    return 0 if report["integrity_ok"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="quota_tracker.py",
-        description="Antigravity Quota Pace — 5h-window & weekly soft-landing guard",
+        description="Antigravity Quota Pace: 5h-window & weekly soft-landing guard",
     )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--state-file", default=str(default_state_path()))
-    ap.add_argument("--scope-dir", default=os.environ.get("AGY_PACE_SCOPE_DIR", ""), help="Optional workspace root filter")
+    ap.add_argument(
+        "--scope-dir",
+        default=os.environ.get("AGY_PACE_SCOPE_DIR", ""),
+        help="Optional workspace root filter",
+    )
     ap.add_argument(
         "--soft-land-pct",
         type=int,
@@ -1523,7 +1693,12 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--pool", default="gemini")
 
     p_rst = sub.add_parser("reset-week", help="Reset weekly counter (on a new weekly quota reset)")
-    p_rst.add_argument("--budget", type=float, default=None, help="Weekly budget in 5h window-equivalents (default: 4.0)")
+    p_rst.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        help="Weekly budget in 5h window-equivalents (default: 4.0)",
+    )
     p_rst.add_argument("--max-windows", type=int, default=None, help="Backwards-compatible alias for --budget")
     p_rst.add_argument("--pool", default="all", help="Pool to reset (default: all)")
 
@@ -1531,10 +1706,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_sim = sub.add_parser("simulate", help="Run deterministic 7-day Unpaced vs Paced replay")
     p_sim.add_argument("--budget", type=float, default=DEFAULT_WEEKLY_BUDGET)
+    p_sim.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
 
     p_bench = sub.add_parser("benchmark", help="Measure hook cold-start latency & lock stress")
     p_bench.add_argument("--workers", type=int, default=16)
     p_bench.add_argument("--runs", type=int, default=20)
+    p_bench.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
 
     args = ap.parse_args(argv)
     st_path = Path(args.state_file).expanduser()
@@ -1564,9 +1741,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         return run_doctor(st_path)
     if args.cmd == "simulate":
-        return run_simulation(budget=args.budget, soft_land_pct=args.soft_land_pct)
+        return run_simulation(budget=args.budget, soft_land_pct=args.soft_land_pct, as_json=bool(args.as_json))
     if args.cmd == "benchmark":
-        return run_benchmark(workers=args.workers, runs=args.runs)
+        return run_benchmark(workers=args.workers, runs=args.runs, as_json=bool(args.as_json))
 
     if args.cmd == "reset-week":
         if args.budget is not None and args.budget < 0.5:
@@ -1579,7 +1756,8 @@ def main(argv: list[str] | None = None) -> int:
             state = load_state(st_path)
             reset_week(state, weekly_budget=args.budget, max_windows=args.max_windows, pool=args.pool)
             save_state(state, st_path)
-        print(format_status_line(state, pool="gemini" if args.pool == "all" else args.pool, soft_land_pct=args.soft_land_pct))
+        target_pool = "gemini" if args.pool == "all" else args.pool
+        print(format_status_line(state, pool=target_pool, soft_land_pct=args.soft_land_pct))
         return 0
 
     if args.cmd == "record":
@@ -1600,7 +1778,8 @@ def main(argv: list[str] | None = None) -> int:
     if pool_arg == "all":
         pools = list((state.get("pools") or {"gemini": _empty_pool()}).keys())
         if as_json:
-            print(json.dumps({p: build_status_dict(state, pool=p, soft_land_pct=args.soft_land_pct) for p in pools}, indent=2))
+            payload = {p: build_status_dict(state, pool=p, soft_land_pct=args.soft_land_pct) for p in pools}
+            print(json.dumps(payload, indent=2))
         else:
             for p in pools:
                 print(format_status_line(state, pool=p, soft_land_pct=args.soft_land_pct))

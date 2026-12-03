@@ -1,4 +1,4 @@
-# Antigravity Quota Pace — Autonomous Pacing & Soft-Landing Rules
+# Antigravity Quota Pace: Autonomous Pacing & Soft-Landing Rules
 
 These guidelines keep long-running autonomous `/goal` and `/swarm` sessions from hitting `429` wakeup freezes or exhausting a rolling weekly quota cap mid-experiment.
 
@@ -13,7 +13,7 @@ The `PreToolUse` safety brake automatically blocks spawning new `swarm(action="a
 3. **Pause recurring heartbeat crons** (e.g., `17,47 * * * *`) while resting so idle ticks never drain the remaining `20%` safety cushion into a `429`.
 4. If a `/swarm` stall `monitor` is active, post a concise `[done] ...` status (with no `@mention`) so it stays silent during the intentional rest.
 5. **Arm a single one-shot wakeup timer:** `schedule(DurationSeconds=secs_to_reset + 90, Prompt=...)` instructing the agent to re-arm the heartbeat cron on wakeup and resume from `HANDOFF.md`.
-6. **End your turn cleanly in IDLE above `0%`** — never let the coordinator hit `429`, because an errored turn can freeze queued scheduled wakeups until a human intervenes.
+6. **End your turn cleanly in IDLE above `0%`:** never let the coordinator hit `429`, because an errored turn can freeze queued scheduled wakeups until a human intervenes.
 
 ## 3. Weekly Rolling-7d Pacing (Default: `4.0` Window-Equivalents)
 - **`FULL_GRIND` (`< 50%` weekly burn):** Normal exploration and parallel execution (`<= 2` concurrent workers).

@@ -1,0 +1,21 @@
+# Dev-only static analysis configuration (ruff + mypy).
+# Runtime scripts/quota_tracker.py has ZERO third-party dependencies (Python 3.9+ stdlib only).
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+src = ["scripts", "tests", "tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "PLW", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_quota_tracker.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+files = ["scripts/quota_tracker.py", "tests/test_quota_tracker.py"]

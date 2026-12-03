@@ -10,12 +10,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import quota_tracker as qt  # noqa: E402
+import quota_tracker as qt
 
 SCRIPT_PATH = str(SCRIPTS_DIR / "quota_tracker.py")
 
@@ -138,6 +139,34 @@ class QuotaTrackerCoreTests(unittest.TestCase):
         self.assertAlmostEqual(rate or 0.0, 30.0, places=1)
         self.assertAlmostEqual(mins_soft or 0.0, 60.0, places=1)
 
+    def test_v1_migration_handles_null_fields(self) -> None:
+        v1: dict[str, Any] = {
+            "week_started_utc": "2026-12-01T20:00:00Z",
+            "max_windows_per_week": None,
+            "windows": [
+                {
+                    "index": 1,
+                    "resets_at_utc": "2026-12-02T01:00:00Z",
+                    "lowest_pct_seen": None,
+                    "latest_pct": 44,
+                    "first_pct_seen": None,
+                },
+                {
+                    "index": 2,
+                    "resets_at_utc": "2026-12-02T06:00:00Z",
+                    "lowest_pct_seen": None,
+                    "latest_pct": None,
+                },
+            ],
+        }
+        v2 = qt._migrate_state(v1, now=self.now)
+        self.assertEqual(v2["weekly_budget_windows"], qt.DEFAULT_WEEKLY_BUDGET)
+        wins = v2["pools"]["gemini"]["windows"]
+        self.assertEqual(len(wins), 2)
+        self.assertEqual(wins[0]["lowest_pct_seen"], 44.0)
+        self.assertEqual(wins[0]["first_pct_seen"], 44.0)
+        self.assertEqual(wins[1]["lowest_pct_seen"], 100.0)
+
     def test_per_conversation_alert_deduplication(self) -> None:
         st = qt._new_state(now=self.now)
         self.assertTrue(qt._record_alert_sent(st, "worker-1", "gemini:w1:low20"))
@@ -157,7 +186,10 @@ class TranscriptParsingTests(unittest.TestCase):
                 {
                     "step_index": 0,
                     "type": "USER_INPUT",
-                    "content": "[quota] model gemini-4-neon is low on quota (5% remaining, resets at 2026-12-02T15:00:00Z)",
+                    "content": (
+                        "[quota] model gemini-4-neon is low on quota "
+                        "(5% remaining, resets at 2026-12-02T15:00:00Z)"
+                    ),
                 },
                 # Step 1: Planner writes code/docs containing fake quota -> MUST BE IGNORED
                 {
@@ -169,7 +201,11 @@ class TranscriptParsingTests(unittest.TestCase):
                 {
                     "step_index": 2,
                     "type": "GENERIC",
-                    "content": 'Showing lines 1-20 of 20\n1: [quota] model gemini-4-neon is low on quota (3% remaining, resets at 2026-12-02T15:00:00Z)',
+                    "content": (
+                        "Showing lines 1-20 of 20\n"
+                        "1: [quota] model gemini-4-neon is low on quota "
+                        "(3% remaining, resets at 2026-12-02T15:00:00Z)"
+                    ),
                 },
                 # Step 3: Genuine swarm(action="models") snapshot with 2 gemini models (80% & 45%) + 1 claude (90%)
                 {
@@ -177,9 +213,18 @@ class TranscriptParsingTests(unittest.TestCase):
                     "type": "GENERIC",
                     "content": json.dumps(
                         {
-                            "gemini-4-hydrogen": {"quota_remaining": "80%", "quota_resets": "2026-12-02T15:00:00Z"},
-                            "gemini-4-neon": {"quota_resets": "2026-12-02T15:00:00Z", "quota_remaining": "45%"},
-                            "Claude Opus 5.5 (thinking)": {"quota_remaining": "90%", "quota_resets": "2026-12-02T16:30:00Z"},
+                            "gemini-4-hydrogen": {
+                                "quota_remaining": "80%",
+                                "quota_resets": "2026-12-02T15:00:00Z",
+                            },
+                            "gemini-4-neon": {
+                                "quota_resets": "2026-12-02T15:00:00Z",
+                                "quota_remaining": "45%",
+                            },
+                            "Claude Opus 5.5 (thinking)": {
+                                "quota_remaining": "90%",
+                                "quota_resets": "2026-12-02T16:30:00Z",
+                            },
                         }
                     ),
                 },
@@ -187,7 +232,10 @@ class TranscriptParsingTests(unittest.TestCase):
                 {
                     "step_index": 4,
                     "type": "GENERIC",
-                    "content": "[quota] model Gemini 4 Neon (High) is low on quota (18% remaining, resets at 2026-12-02T15:00:00Z)",
+                    "content": (
+                        "[quota] model Gemini 4 Neon (High) is low on quota "
+                        "(18% remaining, resets at 2026-12-02T15:00:00Z)"
+                    ),
                 },
                 # Step 5: Truncated record in compact transcript -> resolved via transcript_full.jsonl
                 {
@@ -201,7 +249,10 @@ class TranscriptParsingTests(unittest.TestCase):
             full_line = {
                 "step_index": 5,
                 "type": "GENERIC",
-                "content": "[quota] model gemini-4-neon is low on quota (15% remaining, resets at 2026-12-02T15:00:00Z)",
+                "content": (
+                    "[quota] model gemini-4-neon is low on quota "
+                    "(15% remaining, resets at 2026-12-02T15:00:00Z)"
+                ),
             }
             full.write_text(json.dumps(full_line) + "\n", encoding="utf-8")
 
@@ -219,12 +270,18 @@ class TranscriptParsingTests(unittest.TestCase):
 
 
 class HookAndCliIntegrationTests(unittest.TestCase):
-    def _run(self, args: list[str], *, stdin_obj: dict | None = None, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        args: list[str],
+        *,
+        stdin_obj: dict[str, Any] | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            [sys.executable, SCRIPT_PATH] + args,
+            [sys.executable, SCRIPT_PATH, *args],
             input=json.dumps(stdin_obj) if stdin_obj is not None else None,
             text=True,
             capture_output=True,
@@ -254,7 +311,10 @@ class HookAndCliIntegrationTests(unittest.TestCase):
                     {
                         "step_index": 1,
                         "type": "GENERIC",
-                        "content": f"[quota] model gemini-4-neon is low on quota (17% remaining, resets at {future_reset})",
+                        "content": (
+                            "[quota] model gemini-4-neon is low on quota "
+                            f"(17% remaining, resets at {future_reset})"
+                        ),
                     }
                 )
                 + "\n",
@@ -264,13 +324,15 @@ class HookAndCliIntegrationTests(unittest.TestCase):
                 ["--state-file", str(st), "--hook-pre-invocation"],
                 stdin_obj={"cwd": td, "conversationId": "worker-conv", "transcriptPath": str(tr)},
             )
-            self.assertIn("QUOTA SOFT-LANDING GUARD", json.loads(p_w.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            w_msg = json.loads(p_w.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("QUOTA SOFT-LANDING GUARD", w_msg)
 
             p_c = self._run(
                 ["--state-file", str(st), "--hook-pre-invocation"],
                 stdin_obj={"cwd": td, "conversationId": "coord-conv", "transcriptPath": str(tr)},
             )
-            self.assertIn("QUOTA SOFT-LANDING GUARD", json.loads(p_c.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            c_msg = json.loads(p_c.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("QUOTA SOFT-LANDING GUARD", c_msg)
 
             # Repeated call on same coordinator conversation emits {}
             p_c2 = self._run(
@@ -441,9 +503,94 @@ class HookAndCliIntegrationTests(unittest.TestCase):
                 [sys.executable, SCRIPT_PATH, "--state-file", str(st), "record", "--pct", "50", "--resets", "bad-ts"],
                 text=True,
                 capture_output=True,
+                check=False,
             )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("invalid ISO-8601", proc.stderr)
+
+    def test_pre_tool_use_gate_parking_tools_and_weekly_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            reset_2h = qt._fmt_iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=2))
+            self._run(["--state-file", str(st), "record", "--pct", "15", "--resets", reset_2h])
+
+            # Parking and observation tools must stay allowed even at <=20%.
+            allowed_calls = [
+                {"name": "swarm", "args": {"action": "status"}},
+                {"name": "swarm", "args": {"action": "models"}},
+                {"name": "swarm", "args": {"action": "kill", "name": "w1"}},
+                {"name": "schedule", "args": {"DurationSeconds": 7290, "Prompt": "Resume"}},
+                {"name": "write_file", "args": {"Path": "HANDOFF.md"}},
+            ]
+            for tool_call in allowed_calls:
+                proc = self._run(
+                    ["--state-file", str(st), "--hook-pre-tool-use"],
+                    stdin_obj={"cwd": td, "toolCall": tool_call},
+                )
+                self.assertEqual(json.loads(proc.stdout)["decision"], "allow", msg=str(tool_call))
+
+            # Spawning tools are denied unless AGY_PACE_GATE_SWARM=0.
+            for spawn_call in (
+                {"name": "swarm", "args": {"action": "add", "name": "w2"}},
+                {"name": "invoke_subagent", "args": {"TypeName": "research"}},
+            ):
+                p_deny = self._run(
+                    ["--state-file", str(st), "--hook-pre-tool-use"],
+                    stdin_obj={"cwd": td, "toolCall": spawn_call},
+                )
+                deny_json = json.loads(p_deny.stdout)
+                self.assertEqual(deny_json["decision"], "deny")
+                self.assertIn("safety brake", deny_json["reason"])
+
+                p_override = self._run(
+                    ["--state-file", str(st), "--hook-pre-tool-use"],
+                    stdin_obj={"cwd": td, "toolCall": spawn_call},
+                    env_extra={"AGY_PACE_GATE_SWARM": "0"},
+                )
+                self.assertEqual(json.loads(p_override.stdout)["decision"], "allow")
+
+            # Weekly-cap lockout (>6h reset at <=20%) also blocks spawns cleanly.
+            st_weekly = Path(td) / "weekly_state.json"
+            reset_5d = qt._fmt_iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5))
+            self._run(["--state-file", str(st_weekly), "record", "--pct", "8", "--resets", reset_5d])
+            p_wk_deny = self._run(
+                ["--state-file", str(st_weekly), "--hook-pre-tool-use"],
+                stdin_obj={"cwd": td, "toolCall": {"name": "swarm", "args": {"action": "add"}}},
+            )
+            wk_json = json.loads(p_wk_deny.stdout)
+            self.assertEqual(wk_json["decision"], "deny")
+            self.assertIn("weekly pool", wk_json["reason"])
+
+    def test_simulate_benchmark_and_status_all_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            reset_3h = qt._fmt_iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3))
+            self._run(["--state-file", str(st), "record", "--pct", "65", "--resets", reset_3h, "--pool", "gemini"])
+            self._run(["--state-file", str(st), "record", "--pct", "90", "--resets", reset_3h, "--pool", "claude"])
+
+            p_all = self._run(["--state-file", str(st), "status", "--pool", "all", "--json"])
+            all_data = json.loads(p_all.stdout)
+            self.assertIn("gemini", all_data)
+            self.assertIn("claude", all_data)
+            self.assertAlmostEqual(all_data["gemini"]["weekly_burn_eq"], 0.35, places=2)
+            self.assertAlmostEqual(all_data["claude"]["weekly_burn_eq"], 0.10, places=2)
+
+            p_sim = self._run(["simulate", "--json"])
+            sim_data = json.loads(p_sim.stdout)
+            self.assertEqual(sim_data["metrics"]["unpaced_429_crashes"], 4)
+            self.assertEqual(sim_data["metrics"]["paced_429_crashes"], 0)
+            self.assertEqual(sim_data["metrics"]["paced_soft_landings"], 4)
+            self.assertEqual(sim_data["metrics"]["paced_blocked_spawns"], 4)
+            self.assertAlmostEqual(sim_data["metrics"]["paced_final_burn_eq"], 3.32, places=2)
+            self.assertEqual(len(sim_data["sessions"]), 6)
+
+            p_bench = self._run(["benchmark", "--workers", "12", "--runs", "5", "--json"])
+            bench_data = json.loads(p_bench.stdout)
+            self.assertTrue(bench_data["integrity_ok"])
+            self.assertEqual(bench_data["failures"], 0)
+            self.assertEqual(bench_data["workers"], 12)
+            self.assertEqual(bench_data["actual_min_pct"], bench_data["expected_min_pct"])
+            self.assertEqual(len(bench_data["latencies_ms"]), 5)
 
 
 class PluginManifestSchemaTests(unittest.TestCase):
@@ -456,23 +603,88 @@ class PluginManifestSchemaTests(unittest.TestCase):
         }
         self.assertTrue(set(manifest.keys()).issubset(allowed_keys))
         self.assertIsInstance(manifest["name"], str)
+        self.assertEqual(manifest["version"], qt.__version__)
         self.assertIsInstance(manifest["repository"], str)
         self.assertIsInstance(manifest["homepage"], str)
         self.assertIsInstance(manifest["license"], str)
         self.assertLessEqual(len(manifest.get("suggestedPrompts", [])), 3)
         self.assertTrue((ROOT / manifest["logo"]).is_file())
+        self.assertTrue((ROOT / "rules" / "AGENTS.md").is_file())
+        self.assertTrue((ROOT / "skills" / "quota-pace" / "SKILL.md").is_file())
 
-    def test_hooks_json_and_skill_frontmatter_valid(self) -> None:
+    def test_hooks_json_and_standalone_manifest_path_integrity(self) -> None:
         hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
-        cfg = hooks["antigravity-quota-pace"]
-        for event in ("SessionStart", "PreInvocation", "PreToolUse", "Stop"):
-            self.assertIn(event, cfg)
-            self.assertIsInstance(cfg[event], list)
-        self.assertIn("matcher", cfg["PreToolUse"][0])
-        self.assertIn("hooks", cfg["PreToolUse"][0])
+        standalone = json.loads((ROOT / "examples" / "hooks.standalone.json").read_text(encoding="utf-8"))
+        valid_flags = {
+            "--hook-session-start",
+            "--hook-pre-invocation",
+            "--hook-pre-tool-use",
+            "--hook-stop",
+        }
+
+        for manifest_name, doc in (("hooks.json", hooks), ("hooks.standalone.json", standalone)):
+            cfg = doc["antigravity-quota-pace"]
+            self.assertTrue(cfg["enabled"], msg=manifest_name)
+            for event in ("SessionStart", "PreInvocation", "PreToolUse", "Stop"):
+                self.assertIn(event, cfg, msg=f"{manifest_name}:{event}")
+                entries = cfg[event]
+                self.assertIsInstance(entries, list)
+                hook_items = entries[0]["hooks"] if event == "PreToolUse" else entries
+                if event == "PreToolUse":
+                    self.assertIn("matcher", entries[0])
+                    self.assertIn("swarm", entries[0]["matcher"])
+                    self.assertIn("invoke_subagent", entries[0]["matcher"])
+                for item in hook_items:
+                    cmd_parts = item["command"].split()
+                    self.assertEqual(cmd_parts[0], "python3")
+                    self.assertIn(cmd_parts[-1], valid_flags)
+                    if manifest_name == "hooks.json":
+                        rel_script = cmd_parts[1]
+                        self.assertTrue((ROOT / rel_script).is_file(), msg=f"Missing {rel_script}")
+                    else:
+                        self.assertTrue(cmd_parts[1].endswith("quota_tracker.py"))
 
         skill_md = (ROOT / "skills" / "quota-pace" / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(skill_md.startswith("---\nname: quota-pace\n"))
+
+    def test_repo_zero_em_dash_and_zero_pii_hygiene(self) -> None:
+        em_dash = "\u2014"
+        forbidden_paths = (
+            "/" + "Users/",
+            "C:\\" + "Users\\",
+            "/home/" + "aman",
+            "@" + "gmail.com",
+        )
+        scan_files: list[Path] = []
+        for rel in (
+            "README.md",
+            "plugin.json",
+            "hooks.json",
+            "pyproject.toml",
+            "rules/AGENTS.md",
+            "skills/quota-pace/SKILL.md",
+            "examples/hooks.standalone.json",
+            ".github/workflows/ci.yml",
+        ):
+            p = ROOT / rel
+            if p.is_file():
+                scan_files.append(p)
+        for folder in ("scripts", "tests", "tools", "docs"):
+            d = ROOT / folder
+            if d.is_dir():
+                for p in sorted(d.rglob("*")):
+                    if p.is_file() and p.suffix in {".py", ".md", ".json", ".yml", ".yaml", ".toml"}:
+                        scan_files.append(p)
+
+        for path in scan_files:
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count(em_dash), 0, msg=f"Em dash found in {path.relative_to(ROOT)}")
+            for marker in forbidden_paths:
+                self.assertEqual(
+                    text.count(marker),
+                    0,
+                    msg=f"PII/local path {marker!r} found in {path.relative_to(ROOT)}",
+                )
 
 
 if __name__ == "__main__":

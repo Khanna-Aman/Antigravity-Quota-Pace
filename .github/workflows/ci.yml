@@ -6,10 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -22,10 +30,12 @@ jobs:
             python-version: "3.9"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -34,12 +44,62 @@ jobs:
           python -c "import json; [json.load(open(f, encoding='utf-8')) for f in ('plugin.json', 'hooks.json', 'examples/hooks.standalone.json')]"
 
       - name: Compile check
-        run: python -m py_compile scripts/quota_tracker.py tests/test_quota_tracker.py
+        run: python -m py_compile scripts/quota_tracker.py tests/test_quota_tracker.py tools/generate_charts.py
 
-      - name: Run unit, integration & concurrency tests
+      - name: Run zero-dependency test suite
         run: python -m unittest discover -s tests -v
 
-      - name: Run deterministic 7-day replay & benchmark
+      - name: Run deterministic 7-day replay, benchmark, and doctor
         run: |
           python scripts/quota_tracker.py simulate
           python scripts/quota_tracker.py benchmark --workers 12 --runs 5
+          python scripts/quota_tracker.py --state-file "$RUNNER_TEMP/doctor_state.json" doctor
+        shell: bash
+
+  lint-typecheck:
+    name: Lint & Typecheck (ruff + mypy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dev static checkers
+        run: python -m pip install --disable-pip-version-check ruff mypy
+
+      - name: Run ruff lint
+        run: ruff check scripts/ tests/ tools/
+
+      - name: Run mypy strict typecheck
+        run: mypy scripts/quota_tracker.py tests/test_quota_tracker.py
+
+  verify-charts:
+    name: Verify Chart Generation
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+
+      - name: Install chart generator dependency (matplotlib)
+        run: python -m pip install --disable-pip-version-check matplotlib
+
+      - name: Regenerate telemetry PNGs into temp directory
+        run: |
+          python tools/generate_charts.py --output-dir "$RUNNER_TEMP/charts" --workers 12 --runs 10
+          python -c "from pathlib import Path; import os; d = Path(os.environ['RUNNER_TEMP']) / 'charts'; names = ('replay_7day_pacing.png', 'benchmark_ops_hud.png'); [(_ for _ in ()).throw(AssertionError(n)) if not (d / n).is_file() or (d / n).stat().st_size < 50000 else print(n, (d / n).stat().st_size) for n in names]"
+        shell: bash
